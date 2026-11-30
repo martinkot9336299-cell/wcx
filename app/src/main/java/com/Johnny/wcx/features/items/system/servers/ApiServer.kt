@@ -82,6 +82,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
@@ -362,6 +363,39 @@ object ApiServer : ClickableFeature() {
         }
 
         addTool(
+            name = "sql-query",
+            description = "Run a read-only SELECT against WeChat's main message database (EnMicroMsg.db). " +
+                    "Tables include: message, rcontact, chatroom, conversation, userinfo, etc. " +
+                    "Only SELECT/WITH/PRAGMA are allowed; limit defaults to 200, max 2000.",
+            inputSchema = ToolSchema(
+                properties = buildJsonObject {
+                    addField("sql", "A single SELECT statement (no semicolons, no writes)")
+                    addField("limit", "Max rows to return; default 200, hard cap 2000", "integer")
+                },
+                required = listOf("sql")
+            )
+        ) { req ->
+            val args = req.arguments ?: return@addTool textRes("Arguments are empty", true)
+            val sql = args["sql"]?.jsonPrimitive?.content?.trim() ?: return@addTool textRes("Invalid sql", true)
+            val limit = (args["limit"]?.jsonPrimitive?.intOrNull ?: 200).coerceIn(1, 2000)
+            // 只读保护：只允许 SELECT / WITH / PRAGMA，禁止多语句
+            val head = sql.take(12).uppercase()
+            val readonly = head.startsWith("SELECT") || head.startsWith("WITH") || head.startsWith("PRAGMA")
+            if (!readonly) return@addTool textRes("Only SELECT / WITH / PRAGMA are allowed", true)
+            if (sql.contains(';')) return@addTool textRes("Multiple statements are not allowed", true)
+            val wrapped = if (sql.uppercase().contains("LIMIT ")) sql else "SELECT * FROM ($sql) LIMIT $limit"
+            val rows = com.Johnny.wcx.features.api.core.WeDatabaseApi.executeQuery(wrapped)
+            if (rows.isEmpty()) return@addTool textRes("[] (0 rows)")
+            val sb = StringBuilder("[")
+            rows.forEachIndexed { i, row ->
+                if (i > 0) sb.append(',')
+                sb.append(buildJsonObject { row.forEach { (k, v) -> put(k, v?.toString() ?: "") } }.toString())
+            }
+            sb.append(']')
+            CallToolResult(listOf(TextContent(sb.toString())))
+        }
+
+        addTool(
             name = "get-chat-history",
             description = "List paged messages of specific conversation; latest messages first",
             inputSchema = ToolSchema(
@@ -369,6 +403,7 @@ object ApiServer : ClickableFeature() {
                     addField("conv-id", "Conversation ID of target")
                     addField("page-index", "Page index; defaults to 1, starts from 1", "integer")
                     addField("page-size", "Page size; defaults to 20", "integer")
+                    addField("structured", "If true, return each message as a JSON object {time,timeMs,sender,content,type} instead of a formatted string", "boolean")
                 },
                 required = listOf("conv-id")
             )
@@ -377,8 +412,19 @@ object ApiServer : ClickableFeature() {
             val convId = args["conv-id"]?.jsonPrimitive?.content ?: return@addTool textRes("Invalid conversation ID", true)
             val pageIndex = args["page-index"]?.jsonPrimitive?.intOrNull ?: 1
             val pageSize = args["page-size"]?.jsonPrimitive?.intOrNull ?: 20
+            val structured = args["structured"]?.jsonPrimitive?.booleanOrNull ?: false
             WeChatService.listMessages(convId, pageIndex, pageSize).toCallToolResult { messages ->
-                CallToolResult(messages.map { TextContent("[${it.time}] ${it.sender}: '${it.content}'") })
+                if (structured) {
+                    // 每条消息一个 JSON 对象，字段齐全，便于程序消费
+                    CallToolResult(messages.map { m ->
+                        TextContent(buildJsonObject {
+                            put("time", m.time); put("timeMs", m.timeMs)
+                            put("sender", m.sender); put("content", m.content); put("type", m.type)
+                        }.toString())
+                    })
+                } else {
+                    CallToolResult(messages.map { TextContent("[${it.time}] ${it.sender}: '${it.content}'") })
+                }
             }
         }
 
