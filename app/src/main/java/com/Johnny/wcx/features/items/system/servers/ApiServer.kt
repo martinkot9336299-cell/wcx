@@ -2269,13 +2269,11 @@ object ApiServer : ClickableFeature() {
 
 
             // GET /api/events?types=message,recall&talker=wxid_xxx   —— SSE 事件流
-            get("events") {
+            sse("events") {
                 val types = call.request.queryParameters["types"]?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
                     ?: setOf("message", "recall", "red_packet", "pat")
                 val talker = call.request.queryParameters["talker"]?.takeIf { it.isNotBlank() }
-                sse {
-                    subscribeAndStream(types, talker)
-                }
+                subscribeAndStream(types, talker)
             }
 
             route("auth") {
