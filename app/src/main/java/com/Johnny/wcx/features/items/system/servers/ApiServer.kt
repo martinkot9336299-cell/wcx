@@ -54,6 +54,17 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
+
+import h.Hchat.event.EventBus
+import h.Hchat.event.Events
+import h.Hchat.event.EventHandler
+import io.ktor.server.sse.ServerSSESession
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonPrimitive
 import io.ktor.server.sse.sse
 import io.ktor.util.collections.ConcurrentMap
 import io.ktor.utils.io.jvm.javaio.toInputStream
@@ -1449,6 +1460,78 @@ object ApiServer : ClickableFeature() {
         }
     }
 
+
+    // -------------------------------------------------------------------------
+    // Event stream (/api/events)  —— 把内部 EventBus 的事件以 SSE 推给外部
+    // -------------------------------------------------------------------------
+
+    private val eventsScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val eventJson = kotlinx.serialization.json.Json { encodeDefaults = true }
+
+    private fun eventPayload(kind: String, builder: JsonObjectBuilder.() -> Unit): String {
+        val obj = buildJsonObject {
+            put("type", kind)
+            put("ts", System.currentTimeMillis())
+            builder()
+        }
+        return eventJson.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), obj)
+    }
+
+    private suspend fun ServerSSESession.subscribeAndStream(types: Set<String>, talkerFilter: String?) {
+        val scope = CoroutineScope(coroutineContext)
+        val subs = mutableListOf<h.Hchat.event.EventBus.Subscription>()
+        fun want(t: String) = types.isEmpty() || t in types
+        fun matchTalker(talker: String?) = talkerFilter == null || talker == talkerFilter
+        fun emit(json: String) { scope.launch { runCatching { send(json) } } }
+
+        try {
+            if (want("message")) subs += EventBus.get().subscribe(
+                Events.MessageReceived::class.java,
+                object : EventHandler<Events.MessageReceived> {
+                    override fun handleEvent(e: Events.MessageReceived) {
+                        if (!matchTalker(e.talker)) return
+                        emit(eventPayload("message") {
+                            put("talker", e.talker ?: ""); put("sender", e.sender ?: ""); put("content", e.content ?: "")
+                            put("msgType", e.msgType ?: ""); put("msgSvrId", e.msgSvrId); put("createTime", e.createTimeSeconds)
+                            put("outgoing", e.outgoing); put("selfWxId", e.selfWxId ?: "")
+                        })
+                    }
+                })
+            if (want("recall")) subs += EventBus.get().subscribe(
+                Events.MessageRecalled::class.java,
+                object : EventHandler<Events.MessageRecalled> {
+                    override fun handleEvent(e: Events.MessageRecalled) {
+                        if (!matchTalker(e.talker)) return
+                        emit(eventPayload("recall") { put("talker", e.talker); put("sourceMsgSvrId", e.sourceMsgSvrId) })
+                    }
+                })
+            if (want("red_packet")) subs += EventBus.get().subscribe(
+                Events.RedPacketDetected::class.java,
+                object : EventHandler<Events.RedPacketDetected> {
+                    override fun handleEvent(e: Events.RedPacketDetected) {
+                        if (!matchTalker(e.talker)) return
+                        emit(eventPayload("red_packet") { put("talker", e.talker ?: ""); put("sender", e.sender ?: "") })
+                    }
+                })
+            if (want("pat")) subs += EventBus.get().subscribe(
+                Events.PatDetected::class.java,
+                object : EventHandler<Events.PatDetected> {
+                    override fun handleEvent(e: Events.PatDetected) {
+                        if (!matchTalker(e.talker)) return
+                        emit(eventPayload("pat") { put("talker", e.talker ?: ""); put("fromUser", e.fromUser ?: ""); put("svrId", e.svrId) })
+                    }
+                })
+            send(eventPayload("ready") {
+                put("types", kotlinx.serialization.json.JsonArray(types.sorted().map { JsonPrimitive(it) }))
+            })
+            // 挂住连接直到客户端断开；断开时 coroutineContext 被 cancel
+            try { kotlinx.coroutines.delay(Long.MAX_VALUE) } catch (_: kotlinx.coroutines.CancellationException) { }
+        } finally {
+            subs.forEach { sub -> runCatching { EventBus.get().unsubscribe(sub) } }
+            scope.cancel()
+        }
+    }
+
     // -------------------------------------------------------------------------
     // REST API routes  (/api)
     // -------------------------------------------------------------------------
@@ -2181,6 +2264,17 @@ object ApiServer : ClickableFeature() {
                     val req = runCatching { call.receive<PathRequest>() }.getOrNull()
                         ?: return@post call.respond(HttpStatusCode.BadRequest, ErrorResponse("Invalid request body"))
                     call.respondResult(WeChatService.audioGetDuration(req.path)) { respond(HttpStatusCode.OK, it) }
+                }
+            }
+
+
+            // GET /api/events?types=message,recall&talker=wxid_xxx   —— SSE 事件流
+            get("events") {
+                val types = call.request.queryParameters["types"]?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
+                    ?: setOf("message", "recall", "red_packet", "pat")
+                val talker = call.request.queryParameters["talker"]?.takeIf { it.isNotBlank() }
+                sse {
+                    subscribeAndStream(types, talker)
                 }
             }
 
